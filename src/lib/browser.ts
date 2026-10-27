@@ -22,4 +22,14 @@ async function getBrowserDebuggingURL(): Promise<string> {
   }
 }
 
-export { getBrowserDebuggingURL };
+async function getBrowserBackend(development: boolean): Promise<Bun.WebView.Backend> {
+  if (development) {
+    // Force Bun to spawn a browser with its own temporary profile instead of
+    // auto-connecting to a user's existing browser.
+    return { type: "chrome", url: false };
+  }
+
+  return { type: "chrome", url: await getBrowserDebuggingURL() };
+}
+
+export { getBrowserBackend };

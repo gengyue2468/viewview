@@ -4,8 +4,10 @@ import {
   isValidURL,
   normalizeInputURL,
 } from "./lib/valid";
-import { getBrowserDebuggingURL } from "./lib/browser";
+import { getBrowserBackend } from "./lib/browser";
 import { htmlParser } from "./lib/parser";
+import { ReadCache } from "./lib/cache";
+import { CacheSafety } from "./lib/cache-safety";
 import {
   startNetworkIdleTracking,
   type NetworkIdleTracker,
@@ -36,6 +38,19 @@ const CHALLENGE_POLL_MS = 1_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 480_000;
 const MAX_REQUEST_TIMEOUT_MS = 600_000;
 const NETWORK_IDLE_MAX_WAIT_MS = 5_000;
+const DEVELOPMENT_BROWSER = process.argv.includes("--dev-browser");
+function cacheSetting(name: string, fallback: number, max: number) {
+  const raw = Bun.env[name];
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const value = Number(raw);
+  return Number.isInteger(value) && value >= 0 ? Math.min(value, max) : fallback;
+}
+const CACHE_TTL_MS = cacheSetting("CACHE_TTL_MS", 60_000, 86_400_000);
+const readCache = new ReadCache(
+  cacheSetting("CACHE_MAX_ENTRIES", 200, 10_000),
+  cacheSetting("CACHE_MAX_BYTES", 16 * 1024 * 1024, 256 * 1024 * 1024),
+  cacheSetting("CACHE_MAX_ENTRY_BYTES", 512 * 1024, 16 * 1024 * 1024),
+);
 const MAX_CONCURRENT_READS = Math.max(
   1,
   Math.min(16, Number(Bun.env.MAX_CONCURRENT_READS) || 2),
@@ -63,6 +78,7 @@ interface ChallengeState {
 
 interface ReadDiagnostics {
   startedAt: number;
+  phasesMs: Record<string, number>;
   responseStatus?: number;
   responseURL?: string;
   challengeDetectedAt?: number;
@@ -191,32 +207,59 @@ async function attachNavigationDiagnostics(
 ) {
   await view.cdp("Network.enable");
 
+  let mainFrameId: string | undefined;
+  try {
+    const tree = await view.cdp("Page.getFrameTree") as { frameTree?: { frame?: { id?: string } } };
+    mainFrameId = tree.frameTree?.frame?.id;
+  } catch {
+    // Diagnostics may still work, but caching must remain disabled if the main
+    // frame cannot be identified reliably.
+  }
+  const cacheSafety = mainFrameId ? new CacheSafety(mainFrameId) : null;
+
   const documentRequests = new Set<string>();
   const onRequest = (event: Event) => {
     const data = ((event as MessageEvent).data ?? {}) as {
       requestId?: string;
       type?: string;
+      frameId?: string;
+      redirectResponse?: unknown;
+      request?: { headers?: Record<string, unknown> };
     };
-    if (data.requestId && data.type === "Document") {
+    cacheSafety?.request(data);
+    if (data.requestId && data.type === "Document" && (!mainFrameId || data.frameId === mainFrameId)) {
       documentRequests.add(data.requestId);
     }
   };
   const onResponse = (event: Event) => {
     const data = ((event as MessageEvent).data ?? {}) as {
       requestId?: string;
-      response?: { status?: number; url?: string };
+      type?: string;
+      frameId?: string;
+      hasExtraInfo?: boolean;
+      response?: { status?: number; url?: string; headers?: Record<string, unknown> };
     };
+    cacheSafety?.response(data);
     if (!data.requestId || !documentRequests.has(data.requestId)) return;
     diagnostics.responseStatus = data.response?.status;
     diagnostics.responseURL = data.response?.url;
   };
+  const onRequestExtra = (event: Event) => cacheSafety?.requestExtraInfo((event as MessageEvent).data ?? {});
+  const onResponseExtra = (event: Event) => cacheSafety?.responseExtraInfo((event as MessageEvent).data ?? {});
 
   view.addEventListener("Network.requestWillBeSent", onRequest);
   view.addEventListener("Network.responseReceived", onResponse);
+  view.addEventListener("Network.requestWillBeSentExtraInfo", onRequestExtra);
+  view.addEventListener("Network.responseReceivedExtraInfo", onResponseExtra);
 
-  return () => {
-    view.removeEventListener("Network.requestWillBeSent", onRequest);
-    view.removeEventListener("Network.responseReceived", onResponse);
+  return {
+    cacheSafety,
+    close() {
+      view.removeEventListener("Network.requestWillBeSent", onRequest);
+      view.removeEventListener("Network.responseReceived", onResponse);
+      view.removeEventListener("Network.requestWillBeSentExtraInfo", onRequestExtra);
+      view.removeEventListener("Network.responseReceivedExtraInfo", onResponseExtra);
+    },
   };
 }
 
@@ -246,6 +289,7 @@ function logNavigationDiagnostics(
           ? diagnostics.challengeCompletedAt - diagnostics.challengeDetectedAt
           : null,
       partial,
+      phasesMs: diagnostics.phasesMs,
       durationMs: Date.now() - diagnostics.startedAt,
     }),
   );
@@ -371,6 +415,15 @@ async function navigateToURL(
 }
 
 async function readPage(c: any, url: string) {
+  const requestStartedAt = Date.now();
+  let phaseStartedAt = performance.now();
+  const phasesMs: Record<string, number> = {};
+  const recordPhase = (name: string) => {
+    const now = performance.now();
+    phasesMs[name] = Math.round(now - phaseStartedAt);
+    phaseStartedAt = now;
+  };
+
   if (typeof url !== "string" || !url) {
     return c.json({ error: "似乎没看到 URL" }, 400);
   }
@@ -384,6 +437,7 @@ async function readPage(c: any, url: string) {
   if (!(await isSafeNavigationURL(normalizedUrl))) {
     return c.json({ error: "Unsafe URL" }, 400);
   }
+  recordPhase("validate");
 
   const navigateMs = parseQueryNumber(c, "navigate_timeout", 20000, 1000, 120000);
   const maxWaitMs = parseQueryNumber(c, "max_wait", 60000, 1000, 300000);
@@ -414,6 +468,28 @@ async function readPage(c: any, url: string) {
     return c.json({ error: "Invalid timeout parameter" }, 400);
   }
 
+  const requestCacheControl = (c.req.header("Cache-Control") || "").toLowerCase();
+  const noStore = /(?:^|,)\s*no-store\s*(?:,|$)/.test(requestCacheControl);
+  const forceRefresh = (c.req.header("X-No-Cache") || "").toLowerCase() === "true" ||
+    /(?:^|,)\s*no-cache\s*(?:,|$)/.test(requestCacheControl);
+  const hasClientSecrets = !!c.req.header("Cookie") ||
+    (c.req.method === "GET" && !!c.req.header("Authorization"));
+  const useCache = CACHE_TTL_MS > 0 && !noStore && !hasClientSecrets;
+  const cacheKey = JSON.stringify([
+    c.req.method === "POST" ? "authenticated" : "public",
+    normalizedUrl, navigateMs, maxWaitMs, stableWindowMs, stableThreshold, requestTimeoutMs,
+  ]);
+  c.header("Cache-Control", "no-store");
+  if (useCache && !forceRefresh) {
+    const cached = readCache.get(cacheKey);
+    if (cached !== undefined) {
+      c.header("X-Cache", "HIT");
+      return c.text(cached);
+    }
+  }
+  if (useCache && forceRefresh) readCache.delete(cacheKey);
+  c.header("X-Cache", useCache && !forceRefresh ? "MISS" : "BYPASS");
+
   const releaseReadSlot = tryAcquireReadSlot();
   if (!releaseReadSlot) {
     c.header("Retry-After", "5");
@@ -421,26 +497,24 @@ async function readPage(c: any, url: string) {
   }
 
   const deadlineAt = Date.now() + requestTimeoutMs;
-  const diagnostics: ReadDiagnostics = { startedAt: Date.now() };
+  const diagnostics: ReadDiagnostics = { startedAt: requestStartedAt, phasesMs };
 
   try {
     let partial = false;
 
-    const debuggingURL = await withTimeout(
-      getBrowserDebuggingURL(),
+    const backend = await withTimeout(
+      getBrowserBackend(DEVELOPMENT_BROWSER),
       remainingTime(deadlineAt, 5000, "browser connection"),
       "browser connection",
     );
     const view = new Bun.WebView({
-      backend: {
-        type: "chrome",
-        url: debuggingURL,
-      },
+      backend,
       headless: true,
     });
+    recordPhase("browserConnection");
     const requestSignal = c.req.raw.signal as AbortSignal;
     const onRequestAbort = () => view.close();
-    let cleanupDiagnostics = () => {};
+    let navigationDiagnostics: Awaited<ReturnType<typeof attachNavigationDiagnostics>> | null = null;
     let networkIdleTracker: NetworkIdleTracker | null = null;
 
     requestSignal.addEventListener("abort", onRequestAbort, { once: true });
@@ -468,7 +542,7 @@ async function readPage(c: any, url: string) {
         }
       }
 
-      cleanupDiagnostics = await withTimeout(
+      navigationDiagnostics = await withTimeout(
         attachNavigationDiagnostics(view, diagnostics),
         remainingTime(deadlineAt, 5000, "navigation diagnostics"),
         "navigation diagnostics",
@@ -480,6 +554,18 @@ async function readPage(c: any, url: string) {
         "network tracking",
         () => view.close(),
       );
+      if (forceRefresh) {
+        await withTimeout(
+          (async () => {
+            await view.cdp("Network.setCacheDisabled", { cacheDisabled: true });
+            await view.cdp("Network.setBypassServiceWorker", { bypass: true });
+          })(),
+          remainingTime(deadlineAt, 5000, "cache bypass"),
+          "cache bypass",
+          () => view.close(),
+        );
+      }
+      recordPhase("browserSetup");
 
       if (
         await navigateToURL(
@@ -490,6 +576,7 @@ async function readPage(c: any, url: string) {
       ) {
         partial = true;
       }
+      recordPhase("navigate");
 
       const firstFinalURL = getCurrentURL(view, normalizedUrl);
       if (
@@ -505,6 +592,7 @@ async function readPage(c: any, url: string) {
         deadlineAt,
         diagnostics,
       );
+      recordPhase("challengeAndValidation");
       const challengeFinalURL = getCurrentURL(view, normalizedUrl);
       if (
         /^https?:\/\//i.test(challengeFinalURL) &&
@@ -516,15 +604,12 @@ async function readPage(c: any, url: string) {
         maxWaitMs,
         NETWORK_IDLE_MAX_WAIT_MS,
       );
-      await withTimeout(
-        networkIdleTracker!.wait(
-          stableWindowMs,
-          remainingTime(deadlineAt, networkIdleWaitMs, "network idle"),
-        ),
+      await networkIdleTracker!.wait(
+        stableWindowMs,
         remainingTime(deadlineAt, networkIdleWaitMs, "network idle"),
-        "network idle",
-        () => view.close(),
       );
+      remainingTime(deadlineAt, 1, "network idle");
+      recordPhase("networkIdleAndValidation");
 
       let lastLen = -1;
       let stableCount = 0;
@@ -559,6 +644,7 @@ async function readPage(c: any, url: string) {
 
         await new Promise((r) => setTimeout(r, stableWindowMs));
       }
+      recordPhase("contentStability");
 
       const pageSnapshot = await withTimeout(
         view.evaluate<{
@@ -576,6 +662,8 @@ async function readPage(c: any, url: string) {
           authors: string[];
           html: string;
           text: string;
+          actualURL: string;
+          hasWebStorage: boolean;
         }>(`(() => {
           const meta = (selector) =>
             document.querySelector(selector)?.getAttribute("content") || "";
@@ -626,12 +714,18 @@ async function readPage(c: any, url: string) {
               document.body?.innerText ||
               document.documentElement?.innerText ||
               "",
+            actualURL: location.href,
+            hasWebStorage: (() => {
+              try { return localStorage.length > 0 || sessionStorage.length > 0; }
+              catch { return true; }
+            })(),
           };
         })()`),
         remainingTime(deadlineAt, 5000, "page snapshot"),
         "page snapshot",
         () => view.close(),
       );
+      recordPhase("snapshot");
 
       const { title, description, pageMeta, authors, html, text } = pageSnapshot;
 
@@ -641,6 +735,7 @@ async function readPage(c: any, url: string) {
        */
 
       const rawText = (await htmlParser(url, html)) || text;
+      recordPhase("parse");
       const frontmatter = buildFrontmatter(
         title,
         description,
@@ -657,10 +752,46 @@ ${frontmatter.join("\n")}
 ${rawText}
           `;
 
+      const snapshotIsChallenge = isChallengePage({
+        title,
+        text: text.slice(0, 4000),
+        url: pageSnapshot.actualURL,
+        readyState: "complete",
+      });
+      if (useCache && !partial && !diagnostics.challengeDetectedAt && !snapshotIsChallenge && !pageSnapshot.hasWebStorage) {
+        const ttl = navigationDiagnostics?.cacheSafety?.ttl(pageSnapshot.actualURL, CACHE_TTL_MS) ?? 0;
+        if (ttl > 0) {
+          try {
+            const hasDatabases = await withTimeout(
+              view.evaluate<boolean>(`(async () => {
+                try {
+                  if (!indexedDB.databases) return true;
+                  return (await indexedDB.databases()).length > 0;
+                } catch { return true; }
+              })()`),
+              remainingTime(deadlineAt, 1000, "cache storage check"),
+              "cache storage check",
+            );
+            if (hasDatabases !== false) return c.text(finalText);
+            const result = await withTimeout(
+              view.cdp("Network.getCookies", { urls: [pageSnapshot.actualURL] }) as Promise<{ cookies?: unknown[] }>,
+              remainingTime(deadlineAt, 1000, "cache cookie check"),
+              "cache cookie check",
+            );
+            if (Array.isArray(result.cookies) && result.cookies.length === 0) {
+              const finalTTL = navigationDiagnostics?.cacheSafety?.ttl(pageSnapshot.actualURL, CACHE_TTL_MS) ?? 0;
+              if (finalTTL > 0) readCache.set(cacheKey, finalText, finalTTL);
+            }
+          } catch {
+            // An uncertain cache policy must not prevent returning a valid read.
+          }
+        }
+      }
+
       return c.text(finalText);
     } finally {
       networkIdleTracker?.close();
-      cleanupDiagnostics();
+      navigationDiagnostics?.close();
       requestSignal.removeEventListener("abort", onRequestAbort);
       const finalURL = getCurrentURL(view, normalizedUrl);
       logNavigationDiagnostics(normalizedUrl, finalURL, diagnostics, partial);
@@ -778,7 +909,7 @@ app.post("/read", authMiddleware, async (c) => {
 
 Bun.serve({
   fetch: app.fetch,
-  port: 9233,
+  port: DEVELOPMENT_BROWSER ? Number(Bun.env.DEV_PORT) || 9233 : 9233,
   // Challenge completion may legitimately take up to five minutes. All
   // application-level operations have their own bounded timeouts.
   idleTimeout: 0,

@@ -1,7 +1,7 @@
 {
   "name": "viewview",
   "scripts": {
-    "dev": "bun run --hot src/index.ts"
+    "dev": "bun run --hot src/index.ts --dev-browser"
   },
   "dependencies": {
     "@mizchi/readability": "^0.7.7",

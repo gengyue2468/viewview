@@ -17,6 +17,7 @@ export async function startNetworkIdleTracking(
   const inFlight = new Set<string>();
   const ignoredTypes = new Set(["WebSocket", "EventSource"]);
   const activeWaitCleanups = new Set<() => void>();
+  let lastActivityAt = performance.now();
 
   const onStart = (event: Event) => {
     const data = ((event as MessageEvent).data ?? {}) as {
@@ -26,11 +27,14 @@ export async function startNetworkIdleTracking(
 
     if (!data.requestId || ignoredTypes.has(data.type ?? "")) return;
     inFlight.add(data.requestId);
+    lastActivityAt = performance.now();
   };
 
   const onEnd = (event: Event) => {
     const data = ((event as MessageEvent).data ?? {}) as { requestId?: string };
-    if (data.requestId) inFlight.delete(data.requestId);
+    if (data.requestId && inFlight.delete(data.requestId)) {
+      lastActivityAt = performance.now();
+    }
   };
 
   view.addEventListener("Network.requestWillBeSent", onStart);
@@ -62,10 +66,19 @@ export async function startNetworkIdleTracking(
 
         const armIdleTimer = () => {
           if (idleTimer || settled || inFlight.size > 0) return;
-          idleTimer = setTimeout(settle, Math.max(0, idleTime));
+          const remainingIdleTime = Math.max(
+            0,
+            idleTime - (performance.now() - lastActivityAt),
+          );
+          idleTimer = setTimeout(settle, remainingIdleTime);
         };
 
-        const onActivity = () => {
+        const onActivity = (event: Event) => {
+          const data = ((event as MessageEvent).data ?? {}) as {
+            requestId?: string;
+            type?: string;
+          };
+          if (!data.requestId || ignoredTypes.has(data.type ?? "")) return;
           if (idleTimer) {
             clearTimeout(idleTimer);
             idleTimer = null;
