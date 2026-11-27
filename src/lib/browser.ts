@@ -1,4 +1,16 @@
+const DEBUG_URL_CACHE_TTL_MS = 30_000;
+
+let cachedDebuggingURL: { url: string; expiresAt: number } | null = null;
+
+function invalidateBrowserBackendCache() {
+  cachedDebuggingURL = null;
+}
+
 async function getBrowserDebuggingURL(): Promise<string> {
+  if (cachedDebuggingURL && cachedDebuggingURL.expiresAt > Date.now()) {
+    return cachedDebuggingURL.url;
+  }
+
   try {
     const response = await fetch("http://127.0.0.1:9222/json/version", {
       signal: AbortSignal.timeout(5000),
@@ -14,8 +26,13 @@ async function getBrowserDebuggingURL(): Promise<string> {
       throw new Error("webSocketDebuggerUrl is missing");
     }
 
+    cachedDebuggingURL = {
+      url: data.webSocketDebuggerUrl,
+      expiresAt: Date.now() + DEBUG_URL_CACHE_TTL_MS,
+    };
     return data.webSocketDebuggerUrl;
   } catch (error) {
+    cachedDebuggingURL = null;
     const message = error instanceof Error ? error.message : String(error);
     console.error(`Failed to get browser debugging URL: ${message}`);
     throw new Error("Failed to get browser debugging URL");
@@ -32,4 +49,4 @@ async function getBrowserBackend(development: boolean): Promise<Bun.WebView.Back
   return { type: "chrome", url: await getBrowserDebuggingURL() };
 }
 
-export { getBrowserBackend };
+export { getBrowserBackend, invalidateBrowserBackendCache };

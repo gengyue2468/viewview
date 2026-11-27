@@ -8,7 +8,6 @@
     "@types/turndown": "^5.0.6",
     "cheerio": "^1.2.0",
     "hono": "^4.12.18",
-    "linkedom": "^0.18.12",
     "sanitize-html": "^2.17.4",
     "tldts": "^7.0.30",
     "turndown": "^7.2.4"

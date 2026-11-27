@@ -1,7 +1,8 @@
 import { pluginRegistry } from "./registry";
-import { wechatPlugin } from "./built-in";
+import { bilibiliPlugin, wechatPlugin } from "./built-in";
 
 pluginRegistry.register(wechatPlugin);
+pluginRegistry.register(bilibiliPlugin);
 
 export { pluginRegistry } from "./registry";
 export type { BrowserProfile, UAPlugin } from "./registry";

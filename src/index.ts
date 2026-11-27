@@ -1,10 +1,14 @@
-import { Hono, MiddlewareHandler } from "hono";
+import { createHash, timingSafeEqual } from "node:crypto";
+import { Hono, type MiddlewareHandler } from "hono";
 import {
   isSafeNavigationURL,
   isValidURL,
   normalizeInputURL,
 } from "./lib/valid";
-import { getBrowserBackend } from "./lib/browser";
+import {
+  getBrowserBackend,
+  invalidateBrowserBackendCache,
+} from "./lib/browser";
 import { htmlParser } from "./lib/parser";
 import { ReadCache } from "./lib/cache";
 import { CacheSafety } from "./lib/cache-safety";
@@ -12,15 +16,39 @@ import {
   startNetworkIdleTracking,
   type NetworkIdleTracker,
 } from "./lib/network-idle";
+import {
+  DEFAULT_CHALLENGE_WAIT_MS,
+  FALLBACK_SNAPSHOT_RESERVE_MS,
+  isChallengePage,
+  waitForChallengeCompletion,
+  type ChallengeDiagnostics,
+} from "./lib/challenge";
+import { capturePageSnapshot } from "./lib/snapshot";
+import { waitForContentStability } from "./lib/stability";
+import { buildFrontmatter, formatMarkdownDocument } from "./lib/frontmatter";
+import { Singleflight, awaitWithAbort } from "./lib/singleflight";
+import { enableStaticAssetBlocking } from "./lib/asset-blocker";
+import {
+  OperationTimeoutError,
+  remainingTime,
+  withTimeout,
+} from "./lib/timeout";
 
 import { pluginRegistry, type BrowserProfile } from "./plugins";
+
+function constantTimeEquals(a: string, b: string): boolean {
+  const hashA = createHash("sha256").update(a).digest();
+  const hashB = createHash("sha256").update(b).digest();
+  return timingSafeEqual(hashA, hashB);
+}
 
 const authMiddleware: MiddlewareHandler = async (c, next) => {
   const authorization = c.req.header("Authorization");
   const bearerToken = authorization?.startsWith("Bearer ")
     ? authorization.slice("Bearer ".length)
     : undefined;
-  if (!Bun.env.ACCESS_TOKEN || bearerToken !== Bun.env.ACCESS_TOKEN) {
+  const expectedToken = Bun.env.ACCESS_TOKEN;
+  if (!expectedToken || !bearerToken || !constantTimeEquals(bearerToken, expectedToken)) {
     return c.json({ error: "咦，你是谁啊？" }, 401);
   }
   await next();
@@ -29,28 +57,35 @@ const authMiddleware: MiddlewareHandler = async (c, next) => {
 const app = new Hono();
 
 const method = {
-  allowGet: Bun.env.ALLOW_GET === "true",
-  allowPost: Bun.env.ALLOW_POST === "true",
+  allowGet: () => Bun.env.ALLOW_GET === "true",
+  allowPost: () => Bun.env.ALLOW_POST === "true",
 };
 
-const DEFAULT_CHALLENGE_WAIT_MS = 300_000;
-const CHALLENGE_POLL_MS = 1_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 480_000;
 const MAX_REQUEST_TIMEOUT_MS = 600_000;
 const NETWORK_IDLE_MAX_WAIT_MS = 5_000;
 const DEVELOPMENT_BROWSER = process.argv.includes("--dev-browser");
+
 function cacheSetting(name: string, fallback: number, max: number) {
   const raw = Bun.env[name];
   if (raw === undefined || raw.trim() === "") return fallback;
   const value = Number(raw);
   return Number.isInteger(value) && value >= 0 ? Math.min(value, max) : fallback;
 }
+
 const CACHE_TTL_MS = cacheSetting("CACHE_TTL_MS", 60_000, 86_400_000);
 const readCache = new ReadCache(
   cacheSetting("CACHE_MAX_ENTRIES", 200, 10_000),
   cacheSetting("CACHE_MAX_BYTES", 16 * 1024 * 1024, 256 * 1024 * 1024),
   cacheSetting("CACHE_MAX_ENTRY_BYTES", 512 * 1024, 16 * 1024 * 1024),
 );
+
+type FlightOutcome =
+  | { cacheable: true; text: string }
+  | { cacheable: false };
+
+const inFlightReads = new Singleflight<FlightOutcome>();
+
 const MAX_CONCURRENT_READS = Math.max(
   1,
   Math.min(16, Number(Bun.env.MAX_CONCURRENT_READS) || 2),
@@ -66,27 +101,12 @@ function tryAcquireReadSlot() {
   };
 }
 
-const CHALLENGE_TITLE_PATTERN = /^(?:just a moment|checking your browser|verifying you are human|verify you are human|security check|browser verification|human verification|access verification|one more step|making sure you're not a bot|are you a human|checking your connection|performing security verification|proving you're not a robot|humanity check in progress|checking for signs of life|请稍候|正在检查您的浏览器|正在验证您是否为真人|真人验证|安全检查|浏览器验证|访问验证|还差一步|正在确认您不是机器人|您是真人吗)(?:\.{1,3}|[!。…])?$/i;
-const CHALLENGE_BODY_PATTERN = /(?:checking your browser|verify you are human|security verification|prove you are human|enable javascript and cookies|正在验证您|正在进行安全检查|请完成安全验证)/i;
-
-interface ChallengeState {
-  title: string;
-  url: string;
-  text: string;
-  readyState: string;
-}
-
-interface ReadDiagnostics {
+interface ReadDiagnostics extends ChallengeDiagnostics {
   startedAt: number;
   phasesMs: Record<string, number>;
   responseStatus?: number;
   responseURL?: string;
-  challengeDetectedAt?: number;
-  challengeCompletedAt?: number;
-}
-
-class OperationTimeoutError extends Error {
-  status = 504;
+  snapshotMode?: "evaluate" | "cdp-dom";
 }
 
 function getErrorStatusCode(error: unknown) {
@@ -105,40 +125,25 @@ function getErrorStatusCode(error: unknown) {
   return 500;
 }
 
-async function withTimeout<T>(
-  promise: Promise<T>,
-  timeout: number,
-  label: string,
-  onTimeout?: () => void,
-) {
-  if (!Number.isFinite(timeout) || timeout <= 0) return promise;
-  let id: ReturnType<typeof setTimeout> | undefined;
-  const t = new Promise<never>((_, reject) => {
-    id = setTimeout(
-      () => {
-        reject(new OperationTimeoutError(`${label} failed after ${timeout}ms`));
-        onTimeout?.();
-      },
-      timeout,
-    );
-  });
-  try {
-    return await Promise.race([promise, t]);
-  } finally {
-    if (id) clearTimeout(id);
-  }
-}
-
-function parseQueryNumber(
+export function parseReadNumber(
   c: any,
+  bodyParams: Record<string, unknown> | undefined,
   name: string,
   fallback: number,
   min: number,
   max: number,
   integer = false,
 ): number | null {
-  const raw = c.req.query(name);
+  const bodyRaw = bodyParams?.[name];
+  const raw = bodyRaw !== undefined ? bodyRaw : c.req.query(name);
   if (raw === undefined) return fallback;
+
+  if (typeof raw !== "number" && typeof raw !== "string") {
+    return null;
+  }
+  if (typeof raw === "string" && raw.trim() === "") {
+    return null;
+  }
 
   const value = Number(raw);
   if (
@@ -151,14 +156,6 @@ function parseQueryNumber(
   }
 
   return value;
-}
-
-function remainingTime(deadlineAt: number, requestedMs: number, label: string) {
-  const remaining = deadlineAt - Date.now();
-  if (remaining <= 0) {
-    throw new OperationTimeoutError(`request deadline exceeded during ${label}`);
-  }
-  return Math.min(requestedMs, remaining);
 }
 
 function getCurrentURL(view: Bun.WebView, fallback: string) {
@@ -288,96 +285,13 @@ function logNavigationDiagnostics(
         diagnostics.challengeDetectedAt && diagnostics.challengeCompletedAt
           ? diagnostics.challengeCompletedAt - diagnostics.challengeDetectedAt
           : null,
+      challengeFallback: diagnostics.challengeFallback ?? false,
+      snapshotMode: diagnostics.snapshotMode ?? null,
       partial,
       phasesMs: diagnostics.phasesMs,
       durationMs: Date.now() - diagnostics.startedAt,
     }),
   );
-}
-
-function isChallengePage(state: ChallengeState): boolean {
-  const title = state.title.replace(/\s+/g, " ").trim();
-  const text = state.text.replace(/\s+/g, " ").trim();
-  return CHALLENGE_TITLE_PATTERN.test(title) || CHALLENGE_BODY_PATTERN.test(text);
-}
-
-async function getChallengeState(
-  view: Bun.WebView,
-  timeoutMs: number,
-): Promise<ChallengeState> {
-  return withTimeout(
-    view.evaluate<ChallengeState>(`({
-      title: document.title || "",
-      url: location.href,
-      text: (document.body?.innerText || "").slice(0, 4000),
-      readyState: document.readyState
-    })`),
-    timeoutMs,
-    "challenge check",
-    () => view.close(),
-  );
-}
-
-async function waitForChallengeCompletion(
-  view: Bun.WebView,
-  maxWait: number,
-  deadlineAt: number,
-  diagnostics: ReadDiagnostics,
-): Promise<boolean> {
-  let state = await getChallengeState(
-    view,
-    remainingTime(deadlineAt, 5000, "challenge check"),
-  );
-  if (!isChallengePage(state)) return false;
-
-  diagnostics.challengeDetectedAt = Date.now();
-  const deadline = Math.min(Date.now() + maxWait, deadlineAt);
-  while (Date.now() < deadline) {
-    const remaining = deadline - Date.now();
-    await new Promise((resolve) =>
-      setTimeout(resolve, Math.min(CHALLENGE_POLL_MS, remaining)),
-    );
-
-    state = await getChallengeState(
-      view,
-      remainingTime(deadlineAt, 5000, "challenge check"),
-    );
-    if (!isChallengePage(state) && state.readyState === "complete") {
-      diagnostics.challengeCompletedAt = Date.now();
-      return true;
-    }
-  }
-
-  throw new OperationTimeoutError(
-    `challenge failed to complete after ${maxWait}ms`,
-  );
-}
-
-function buildFrontmatter(
-  title: string,
-  description: string,
-  pageMeta: Record<string, string> | null,
-  authors: string[],
-  url: string,
-  partial: boolean,
-): string[] {
-  const meta = pageMeta || ({} as Record<string, string>);
-  return [
-    `title: ${title || "无题"}`,
-    description ? `description: ${description}` : null,
-    meta.siteName ? `site_name: ${meta.siteName}` : null,
-    meta.pageType ? `type: ${meta.pageType}` : null,
-    authors.length > 0 ? `author: ${authors.join(", ")}` : null,
-    meta.publishedTime ? `published_time: ${meta.publishedTime}` : null,
-    meta.modifiedTime ? `modified_time: ${meta.modifiedTime}` : null,
-    meta.section ? `section: ${meta.section}` : null,
-    meta.keywords ? `keywords: ${meta.keywords}` : null,
-    meta.canonicalUrl && meta.canonicalUrl !== url
-      ? `canonical_url: ${meta.canonicalUrl}`
-      : null,
-    `url: ${url}`,
-    partial ? `partial: true` : null,
-  ].filter((value): value is string => value !== null);
 }
 
 async function navigateToURL(
@@ -414,7 +328,11 @@ async function navigateToURL(
   return false;
 }
 
-async function readPage(c: any, url: string) {
+async function readPage(
+  c: any,
+  url: unknown,
+  bodyParams?: Record<string, unknown>,
+) {
   const requestStartedAt = Date.now();
   let phaseStartedAt = performance.now();
   const phasesMs: Record<string, number> = {};
@@ -439,18 +357,28 @@ async function readPage(c: any, url: string) {
   }
   recordPhase("validate");
 
-  const navigateMs = parseQueryNumber(c, "navigate_timeout", 20000, 1000, 120000);
-  const maxWaitMs = parseQueryNumber(c, "max_wait", 60000, 1000, 300000);
-  const stableWindowMs = parseQueryNumber(c, "stable_window", 200, 50, 5000);
-  const requestTimeoutMs = parseQueryNumber(
+  const navigateMs = parseReadNumber(c, bodyParams, "navigate_timeout", 20000, 1000, 120000);
+  const maxWaitMs = parseReadNumber(c, bodyParams, "max_wait", 60000, 1000, 300000);
+  const stableWindowMs = parseReadNumber(c, bodyParams, "stable_window", 200, 50, 5000);
+  const requestTimeoutMs = parseReadNumber(
     c,
+    bodyParams,
     "request_timeout",
     DEFAULT_REQUEST_TIMEOUT_MS,
     1000,
     MAX_REQUEST_TIMEOUT_MS,
   );
-  const stableThreshold = parseQueryNumber(
+  const challengeTimeoutMs = parseReadNumber(
     c,
+    bodyParams,
+    "challenge_timeout",
+    DEFAULT_CHALLENGE_WAIT_MS,
+    0,
+    DEFAULT_CHALLENGE_WAIT_MS,
+  );
+  const stableThreshold = parseReadNumber(
+    c,
+    bodyParams,
     "stable_threshold",
     3,
     1,
@@ -463,11 +391,13 @@ async function readPage(c: any, url: string) {
     maxWaitMs === null ||
     stableWindowMs === null ||
     requestTimeoutMs === null ||
+    challengeTimeoutMs === null ||
     stableThreshold === null
   ) {
     return c.json({ error: "Invalid timeout parameter" }, 400);
   }
 
+  const requestSignal = c.req.raw.signal as AbortSignal;
   const requestCacheControl = (c.req.header("Cache-Control") || "").toLowerCase();
   const noStore = /(?:^|,)\s*no-store\s*(?:,|$)/.test(requestCacheControl);
   const forceRefresh = (c.req.header("X-No-Cache") || "").toLowerCase() === "true" ||
@@ -477,14 +407,37 @@ async function readPage(c: any, url: string) {
   const useCache = CACHE_TTL_MS > 0 && !noStore && !hasClientSecrets;
   const cacheKey = JSON.stringify([
     c.req.method === "POST" ? "authenticated" : "public",
-    normalizedUrl, navigateMs, maxWaitMs, stableWindowMs, stableThreshold, requestTimeoutMs,
+    normalizedUrl,
+    navigateMs,
+    maxWaitMs,
+    stableWindowMs,
+    stableThreshold,
+    requestTimeoutMs,
+    challengeTimeoutMs,
   ]);
   c.header("Cache-Control", "no-store");
+
   if (useCache && !forceRefresh) {
     const cached = readCache.get(cacheKey);
     if (cached !== undefined) {
       c.header("X-Cache", "HIT");
       return c.text(cached);
+    }
+
+    const existingFlight = inFlightReads.get(cacheKey);
+    if (existingFlight) {
+      try {
+        const outcome = await awaitWithAbort(existingFlight, requestSignal);
+        if (outcome.cacheable) {
+          c.header("X-Cache", "HIT");
+          return c.text(outcome.text);
+        }
+      } catch {
+        if (requestSignal.aborted) {
+          return c.json({ error: "抓取页面失败", message: "Request aborted" }, 499);
+        }
+        // Leader failed or aborted; fall through and perform an independent read.
+      }
     }
   }
   if (useCache && forceRefresh) readCache.delete(cacheKey);
@@ -496,23 +449,31 @@ async function readPage(c: any, url: string) {
     return c.json({ error: "Too many reads in progress" }, 429);
   }
 
+  const flight = useCache && !forceRefresh ? inFlightReads.start(cacheKey) : null;
   const deadlineAt = Date.now() + requestTimeoutMs;
   const diagnostics: ReadDiagnostics = { startedAt: requestStartedAt, phasesMs };
+  let sharedResultText: string | null = null;
 
   try {
     let partial = false;
+    let evaluateBlocked = false;
 
     const backend = await withTimeout(
       getBrowserBackend(DEVELOPMENT_BROWSER),
       remainingTime(deadlineAt, 5000, "browser connection"),
       "browser connection",
     );
-    const view = new Bun.WebView({
-      backend,
-      headless: true,
-    });
+    let view: Bun.WebView;
+    try {
+      view = new Bun.WebView({
+        backend,
+        headless: true,
+      });
+    } catch (error) {
+      if (!DEVELOPMENT_BROWSER) invalidateBrowserBackendCache();
+      throw error;
+    }
     recordPhase("browserConnection");
-    const requestSignal = c.req.raw.signal as AbortSignal;
     const onRequestAbort = () => view.close();
     let navigationDiagnostics: Awaited<ReturnType<typeof attachNavigationDiagnostics>> | null = null;
     let networkIdleTracker: NetworkIdleTracker | null = null;
@@ -554,6 +515,14 @@ async function readPage(c: any, url: string) {
         "network tracking",
         () => view.close(),
       );
+      if (Bun.env.BLOCK_STATIC_ASSETS === "true") {
+        await withTimeout(
+          enableStaticAssetBlocking(view),
+          remainingTime(deadlineAt, 5000, "asset blocking"),
+          "asset blocking",
+          () => view.close(),
+        );
+      }
       if (forceRefresh) {
         await withTimeout(
           (async () => {
@@ -586,12 +555,13 @@ async function readPage(c: any, url: string) {
         throw new Error("Unsafe navigation target");
       }
 
-      await waitForChallengeCompletion(
-        view,
-        remainingTime(deadlineAt, DEFAULT_CHALLENGE_WAIT_MS, "challenge"),
+      const challengeResult = await waitForChallengeCompletion(view, {
+        maxWaitMs: challengeTimeoutMs,
         deadlineAt,
         diagnostics,
-      );
+        getResponseStatus: () => diagnostics.responseStatus,
+        signal: requestSignal,
+      });
       recordPhase("challengeAndValidation");
       const challengeFinalURL = getCurrentURL(view, normalizedUrl);
       if (
@@ -600,141 +570,72 @@ async function readPage(c: any, url: string) {
       ) {
         throw new Error("Unsafe navigation target");
       }
-      const networkIdleWaitMs = Math.min(
-        maxWaitMs,
-        NETWORK_IDLE_MAX_WAIT_MS,
-      );
-      await networkIdleTracker!.wait(
-        stableWindowMs,
-        remainingTime(deadlineAt, networkIdleWaitMs, "network idle"),
-      );
-      remainingTime(deadlineAt, 1, "network idle");
-      recordPhase("networkIdleAndValidation");
 
-      let lastLen = -1;
-      let stableCount = 0;
-      const pollStarted = Date.now();
-
-      while (true) {
-        const elapsed = Date.now() - pollStarted;
-        if (elapsed >= maxWaitMs || Date.now() >= deadlineAt) {
-          partial = true;
-          break;
-        }
-
-        const contentState = await withTimeout(
-          view.evaluate<{ contentLen: number; readyState: string }>(
-            "({ contentLen: document.body?.innerText?.length ?? 0, readyState: document.readyState })",
-          ),
-          remainingTime(deadlineAt, 5000, "content check"),
-          "content check",
-          () => view.close(),
+      evaluateBlocked = challengeResult.evaluateBlocked;
+      const challengeFallback = challengeResult.status === "fallback";
+      if (challengeFallback) {
+        partial = true;
+      } else {
+        const snapshotReserve = Math.min(
+          FALLBACK_SNAPSHOT_RESERVE_MS,
+          Math.floor(Math.max(0, deadlineAt - Date.now()) / 2),
         );
-
-        if (
-          contentState.readyState === "complete" &&
-          contentState.contentLen === lastLen
-        ) {
-          stableCount++;
-          if (stableCount >= stableThreshold) break;
-        } else {
-          stableCount = 0;
-          lastLen = contentState.contentLen;
+        const availableForIdle = Math.max(
+          0,
+          deadlineAt - Date.now() - snapshotReserve,
+        );
+        const networkIdleWaitMs = Math.min(
+          maxWaitMs,
+          NETWORK_IDLE_MAX_WAIT_MS,
+          availableForIdle,
+        );
+        if (networkIdleWaitMs > 0) {
+          await networkIdleTracker!.wait(stableWindowMs, networkIdleWaitMs);
         }
+        recordPhase("networkIdleAndValidation");
 
-        await new Promise((r) => setTimeout(r, stableWindowMs));
+        const stabilityResult = await waitForContentStability(view, {
+          maxWaitMs,
+          stableWindowMs,
+          stableThreshold,
+          deadlineAt,
+          signal: requestSignal,
+        });
+        if (stabilityResult.partial) partial = true;
+        if (stabilityResult.evaluateBlocked) evaluateBlocked = true;
+        recordPhase("contentStability");
       }
-      recordPhase("contentStability");
 
-      const pageSnapshot = await withTimeout(
-        view.evaluate<{
-          title: string;
-          description: string;
-          pageMeta: {
-            siteName: string;
-            pageType: string;
-            publishedTime: string;
-            modifiedTime: string;
-            keywords: string;
-            section: string;
-            canonicalUrl: string;
-          };
-          authors: string[];
-          html: string;
-          text: string;
-          actualURL: string;
-          hasWebStorage: boolean;
-        }>(`(() => {
-          const meta = (selector) =>
-            document.querySelector(selector)?.getAttribute("content") || "";
-
-          return {
-            title:
-              document.title ||
-              meta('meta[property="og:title"]') ||
-              meta('meta[name="twitter:title"]') ||
-              document.querySelector("h1")?.textContent?.trim() ||
-              document.querySelector("h2")?.textContent?.trim() ||
-              "",
-            description:
-              meta('meta[name="description"]') ||
-              meta('meta[property="og:description"]') ||
-              meta('meta[name="twitter:description"]') ||
-              document.querySelector("p")?.textContent?.trim() ||
-              "",
-            pageMeta: {
-              siteName:
-                meta('meta[property="og:site_name"]') ||
-                meta('meta[name="application-name"]'),
-              pageType: meta('meta[property="og:type"]'),
-              publishedTime:
-                meta('meta[property="article:published_time"]') ||
-                meta('meta[property="og:published_time"]') ||
-                meta('meta[name="pubdate"]'),
-              modifiedTime:
-                meta('meta[property="article:modified_time"]') ||
-                meta('meta[property="og:updated_time"]') ||
-                meta('meta[name="lastmod"]'),
-              keywords:
-                meta('meta[name="keywords"]') ||
-                meta('meta[property="article:tag"]'),
-              section: meta('meta[property="article:section"]'),
-              canonicalUrl:
-                document.querySelector('link[rel="canonical"]')?.href || "",
-            },
-            authors: Array.from(
-              document.querySelectorAll(
-                'meta[name="author"], meta[property="article:author"]',
-              ),
-            )
-              .map((element) => element.getAttribute("content") || "")
-              .filter(Boolean),
-            html: document.documentElement?.outerHTML || "",
-            text:
-              document.body?.innerText ||
-              document.documentElement?.innerText ||
-              "",
-            actualURL: location.href,
-            hasWebStorage: (() => {
-              try { return localStorage.length > 0 || sessionStorage.length > 0; }
-              catch { return true; }
-            })(),
-          };
-        })()`),
-        remainingTime(deadlineAt, 5000, "page snapshot"),
-        "page snapshot",
-        () => view.close(),
-      );
+      const snapshotResult = await capturePageSnapshot(view, {
+        fallbackURL: challengeFinalURL,
+        deadlineAt,
+        skipEvaluate: evaluateBlocked,
+        onCdpTimeout: () => view.close(),
+      });
+      const pageSnapshot = snapshotResult.snapshot;
+      diagnostics.snapshotMode = snapshotResult.mode;
+      if (snapshotResult.mode === "cdp-dom") {
+        partial = true;
+      }
       recordPhase("snapshot");
+
+      if (
+        /^https?:\/\//i.test(pageSnapshot.actualURL) &&
+        pageSnapshot.actualURL !== challengeFinalURL &&
+        !(await isSafeNavigationURL(pageSnapshot.actualURL))
+      ) {
+        throw new Error("Unsafe navigation target");
+      }
 
       const { title, description, pageMeta, authors, html, text } = pageSnapshot;
 
       /*
-       * All page data is collected in one evaluate call so metadata and HTML
+       * All page data is collected in one snapshot call so metadata and HTML
        * describe the same DOM state and cannot overlap on the WebView slot.
        */
 
-      const rawText = (await htmlParser(url, html)) || text;
+      const rawText =
+        (await htmlParser(pageSnapshot.actualURL || normalizedUrl, html)) || text;
       recordPhase("parse");
       const frontmatter = buildFrontmatter(
         title,
@@ -745,19 +646,18 @@ async function readPage(c: any, url: string) {
         partial,
       );
 
-      const finalText = `---
-${frontmatter.join("\n")}
----
+      const finalText = formatMarkdownDocument(frontmatter, rawText);
 
-${rawText}
-          `;
-
-      const snapshotIsChallenge = isChallengePage({
-        title,
-        text: text.slice(0, 4000),
-        url: pageSnapshot.actualURL,
-        readyState: "complete",
-      });
+      const snapshotIsChallenge = isChallengePage(
+        {
+          title,
+          text: text.slice(0, 4000),
+          textLength: text.trim().length,
+          url: pageSnapshot.actualURL,
+          readyState: "complete",
+        },
+        diagnostics.responseStatus,
+      );
       if (useCache && !partial && !diagnostics.challengeDetectedAt && !snapshotIsChallenge && !pageSnapshot.hasWebStorage) {
         const ttl = navigationDiagnostics?.cacheSafety?.ttl(pageSnapshot.actualURL, CACHE_TTL_MS) ?? 0;
         if (ttl > 0) {
@@ -772,15 +672,18 @@ ${rawText}
               remainingTime(deadlineAt, 1000, "cache storage check"),
               "cache storage check",
             );
-            if (hasDatabases !== false) return c.text(finalText);
-            const result = await withTimeout(
-              view.cdp("Network.getCookies", { urls: [pageSnapshot.actualURL] }) as Promise<{ cookies?: unknown[] }>,
-              remainingTime(deadlineAt, 1000, "cache cookie check"),
-              "cache cookie check",
-            );
-            if (Array.isArray(result.cookies) && result.cookies.length === 0) {
-              const finalTTL = navigationDiagnostics?.cacheSafety?.ttl(pageSnapshot.actualURL, CACHE_TTL_MS) ?? 0;
-              if (finalTTL > 0) readCache.set(cacheKey, finalText, finalTTL);
+            if (hasDatabases === false) {
+              const result = await withTimeout(
+                view.cdp("Network.getCookies", { urls: [pageSnapshot.actualURL] }) as Promise<{ cookies?: unknown[] }>,
+                remainingTime(deadlineAt, 1000, "cache cookie check"),
+                "cache cookie check",
+              );
+              if (Array.isArray(result.cookies) && result.cookies.length === 0) {
+                const finalTTL = navigationDiagnostics?.cacheSafety?.ttl(pageSnapshot.actualURL, CACHE_TTL_MS) ?? 0;
+                if (finalTTL > 0 && readCache.set(cacheKey, finalText, finalTTL)) {
+                  sharedResultText = finalText;
+                }
+              }
             }
           } catch {
             // An uncertain cache policy must not prevent returning a valid read.
@@ -804,13 +707,22 @@ ${rawText}
       getErrorStatusCode(error),
     );
   } finally {
+    if (flight) {
+      flight.resolve(
+        sharedResultText !== null
+          ? { cacheable: true, text: sharedResultText }
+          : { cacheable: false },
+      );
+    }
     releaseReadSlot();
   }
 }
 
 app.get("/", (c) => {
-  const getMethodIntro = method.allowGet ? "GET /:url" : null;
-  const postMethodIntro = method.allowPost
+  const allowGet = method.allowGet();
+  const allowPost = method.allowPost();
+  const getMethodIntro = allowGet ? "GET /:url" : null;
+  const postMethodIntro = allowPost
     ? 'POST /read with JSON body { "url": "..." }'
     : null;
 
@@ -829,8 +741,8 @@ ${endpoints.map((e) => `- ${e}`).join("\n")}
 
 ## Example:
 
-${method.allowGet ? "- GET /https://example.com" : ""}
-${method.allowPost ? '- POST /read with body { "url": "https://example.com" }' : ""}
+${allowGet ? "- GET /https://example.com" : ""}
+${allowPost ? '- POST /read with body { "url": "https://example.com" }' : ""}
 
 ## Health Check:
 
@@ -850,9 +762,10 @@ const SERVICE_QUERY_PARAMS = new Set([
   "stable_window",
   "stable_threshold",
   "request_timeout",
+  "challenge_timeout",
 ]);
 
-function getLegacyGetURL(c: any): string {
+export function getLegacyGetURL(c: any): string {
   const target = decodeURIComponent(c.req.path.slice(1));
   const requestURL = new URL(c.req.url);
   const targetParams = new URLSearchParams();
@@ -865,7 +778,7 @@ function getLegacyGetURL(c: any): string {
   return `${target}${target.includes("?") ? "&" : "?"}${targetParams}`;
 }
 
-function getExplicitGetURL(c: any): string {
+export function getExplicitGetURL(c: any): string {
   const target = c.req.query("url") || "";
   const requestURL = new URL(c.req.url);
   const targetParams = new URLSearchParams();
@@ -881,14 +794,14 @@ function getExplicitGetURL(c: any): string {
 }
 
 app.get("/read", async (c) => {
-  if (!method.allowGet) {
+  if (!method.allowGet()) {
     return c.json({ error: "Method Not Allowed" }, 405);
   }
   return readPage(c, getExplicitGetURL(c));
 });
 
 app.get("/*", (c) => {
-  if (!method.allowGet) {
+  if (!method.allowGet()) {
     return c.json({ error: "Method Not Allowed" }, 405);
   }
 
@@ -900,17 +813,33 @@ app.get("/*", (c) => {
 });
 
 app.post("/read", authMiddleware, async (c) => {
-  if (!method.allowPost) {
+  if (!method.allowPost()) {
     return c.json({ error: "Method Not Allowed" }, 405);
   }
-  const req = await c.req.json();
-  return readPage(c, req.url);
+
+  let body: unknown;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "Invalid JSON body" }, 400);
+  }
+
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    return c.json({ error: "Invalid JSON body" }, 400);
+  }
+
+  const params = body as Record<string, unknown>;
+  return readPage(c, params.url, params);
 });
 
-Bun.serve({
-  fetch: app.fetch,
-  port: DEVELOPMENT_BROWSER ? Number(Bun.env.DEV_PORT) || 9233 : 9233,
-  // Challenge completion may legitimately take up to five minutes. All
-  // application-level operations have their own bounded timeouts.
-  idleTimeout: 0,
-});
+export { app };
+
+if (import.meta.main) {
+  Bun.serve({
+    fetch: app.fetch,
+    port: DEVELOPMENT_BROWSER ? Number(Bun.env.DEV_PORT) || 9233 : 9233,
+    // Challenge completion may legitimately take up to five minutes. All
+    // application-level operations have their own bounded timeouts.
+    idleTimeout: 0,
+  });
+}

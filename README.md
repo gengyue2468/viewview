@@ -23,15 +23,17 @@ curl -X POST http://localhost:9233/read \
 
 本地开发运行 `bun run dev`：Bun 会自动查找已安装的 Chrome、Chromium、Edge 或 Brave，并使用独立临时 profile 启动无头浏览器，无需手动启动浏览器或开放 CDP 端口。可通过 `BUN_CHROME_PATH` 指定浏览器可执行文件，使用 `DEV_PORT` 更改开发服务端口（默认 `9233`）。浏览器在首次抓取时启动。
 
-其他启动方式保持原有行为：需要在服务端安装 chromium、chrome 或者 edge，并在 `127.0.0.1:9222` 暴露 CDP 调试端口。挑战页会在同一个浏览器会话中等待最多 300 秒，验证自然完成后再提取页面；不会自动处理需要交互的验证码。
+其他启动方式保持原有行为：需要在服务端安装 chromium、chrome 或者 edge，并在 `127.0.0.1:9222` 暴露 CDP 调试端口。挑战页会在同一个浏览器会话中等待最多 300 秒（可通过 `challenge_timeout` 查询参数调整，范围 `0`–`300000` 毫秒，`0` 表示跳过等待），验证自然完成后再提取页面；不会自动处理需要交互的验证码。若挑战等待超时或检测异常，会自动预留时间窗口兜底直接抓取当前 DOM（优先通过页面快照提取，`evaluate` 不可用时回退至 CDP `DOM.getOuterHTML`），返回结果会标记 `partial: true` 且不会写入缓存。
 
-默认启用内置站点兼容性 UA profile；设置 `ENABLE_UA_OVERRIDE=false` 可关闭。微信 profile 同时调整语言、Client Hints 和移动视口，不只是替换 UA 字符串。
+默认启用内置站点兼容性 UA profile（包含微信与 Bilibili）；设置 `ENABLE_UA_OVERRIDE=false` 可关闭。微信 profile 同时调整语言、Client Hints 和移动视口，不只是替换 UA 字符串。如需进一步提速并节省带宽，可设置 `BLOCK_STATIC_ASSETS=true` 在 CDP 网络层拦截图片、字体和音视频等非文本资源。
 
-`[read]` 日志中的 `phasesMs` 记录校验、浏览器初始化、导航、挑战检测、网络等待、内容稳定检查、快照和解析耗时，便于定位慢请求；该日志中的 URL 不包含查询参数。
+`POST /read` 支持在 JSON Body 或查询参数中传递 `navigate_timeout`、`max_wait`、`stable_window`、`stable_threshold`、`request_timeout` 和 `challenge_timeout`（Body 优先）。
+
+`[read]` 日志中的 `phasesMs` 记录校验、浏览器初始化、导航、挑战检测、网络等待、内容稳定检查、快照和解析耗时，同时记录 `challengeFallback` 和 `snapshotMode` 便于定位慢请求或兜底抓取；该日志中的 URL 不包含查询参数。
 
 ## 缓存
 
-抓取结果默认保存在当前进程的内存中，最长 60 秒，最多 200 条、约 16 MiB，单条最多约 512 KiB；超出容量时按最近最少使用淘汰。可通过 `CACHE_TTL_MS`、`CACHE_MAX_ENTRIES`、`CACHE_MAX_BYTES` 和 `CACHE_MAX_ENTRY_BYTES` 调整，`CACHE_TTL_MS=0` 关闭缓存。重启后缓存清空，多进程或多实例之间不共享。
+抓取结果默认保存在当前进程的内存中，最长 60 秒，最多 200 条、约 16 MiB，单条最多约 512 KiB；超出容量时按最近最少使用淘汰。可通过 `CACHE_TTL_MS`、`CACHE_MAX_ENTRIES`、`CACHE_MAX_BYTES` 和 `CACHE_MAX_ENTRY_BYTES` 调整，`CACHE_TTL_MS=0` 关闭缓存。重启后缓存清空，多进程或多实例之间不共享。同时对并发到达的相同可缓存请求做 in-flight 合并（Singleflight），仅在确认结果可安全缓存时复用，避免重复占用浏览器槽位。
 
 响应头 `X-Cache: HIT` 表示命中，`MISS` 表示未命中，`BYPASS` 表示跳过读取。请求头 `X-No-Cache: true` 或 `Cache-Control: no-cache` 会清除对应的旧缓存并重新抓取，同时绕过浏览器的网络缓存和 Service Worker；成功且符合缓存条件时可重新写入。`Cache-Control: no-store` 则既不读取也不写入。返回给调用方的结果使用 `Cache-Control: no-store`，防止其他代理缓存。
 
