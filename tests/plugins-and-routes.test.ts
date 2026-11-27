@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { app } from "../src/index";
+import { app } from "../src/app";
 import {
   enableStaticAssetBlocking,
   STATIC_ASSET_BLOCK_PATTERNS,
