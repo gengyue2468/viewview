@@ -29,6 +29,8 @@ curl -X POST http://localhost:9233/read \
 
 `POST /read` 支持在 JSON Body 或查询参数中传递 `navigate_timeout`、`max_wait`、`stable_window`、`stable_threshold`、`request_timeout` 和 `challenge_timeout`（Body 优先）。
 
+默认请求预算为 480 秒，从请求开始计时，可通过 `request_timeout` 调整。URL 校验和等待同一抓取任务也受预算限制。导航超时时会尽量保留页面并提取已有内容；未能完成的结果标记 `partial: true`。超大页面会限制正文长度并标为部分结果。若超时时没有可用快照，接口返回说明抓取未完成的 Markdown，并附带 `X-Read-Partial: true`；这不代表成功取得了正文。网络断开、客户端取消或代理自行超时仍可能导致无法返回。
+
 `[read]` 日志中的 `phasesMs` 记录校验、浏览器初始化、导航、挑战检测、网络等待、内容稳定检查、快照和解析耗时，同时记录 `challengeFallback` 和 `snapshotMode` 便于定位慢请求或兜底抓取；该日志中的 URL 不包含查询参数。
 
 ## 缓存

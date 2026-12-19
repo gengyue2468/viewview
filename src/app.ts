@@ -294,10 +294,11 @@ function logNavigationDiagnostics(
   );
 }
 
-async function navigateToURL(
+export async function navigateToURL(
   view: Bun.WebView,
   target: string,
   timeoutMs: number,
+  preserveOnTimeout = false,
 ): Promise<boolean> {
   let navFailed: Error | null = null;
 
@@ -308,10 +309,13 @@ async function navigateToURL(
     await withTimeout(view.navigate(target), timeoutMs, "navigate", () => {
       // WebView has no abort signal. Closing the view prevents a timed-out
       // navigation from racing with later operations on the same target.
-      view.close();
+      if (!preserveOnTimeout) view.close();
     });
   } catch (error) {
-    if (error instanceof OperationTimeoutError) throw error;
+    if (error instanceof OperationTimeoutError) {
+      if (preserveOnTimeout) return true;
+      throw error;
+    }
     const failure = navFailed as Error | null;
     if (failure) {
       console.warn(`Navigate to ${target} failed: ${failure.message}`);
@@ -352,12 +356,7 @@ async function readPage(
     return c.json({ error: "URL 无效欸" }, 400);
   }
 
-  if (!(await isSafeNavigationURL(normalizedUrl))) {
-    return c.json({ error: "Unsafe URL" }, 400);
-  }
-  recordPhase("validate");
-
-  const navigateMs = parseReadNumber(c, bodyParams, "navigate_timeout", 20000, 1000, 120000);
+  const navigateMs = parseReadNumber(c, bodyParams, "navigate_timeout", 60000, 1000, 120000);
   const maxWaitMs = parseReadNumber(c, bodyParams, "max_wait", 60000, 1000, 300000);
   const stableWindowMs = parseReadNumber(c, bodyParams, "stable_window", 200, 50, 5000);
   const requestTimeoutMs = parseReadNumber(
@@ -397,6 +396,29 @@ async function readPage(
     return c.json({ error: "Invalid timeout parameter" }, 400);
   }
 
+  const deadlineAt = requestStartedAt + requestTimeoutMs;
+  const timeoutResponse = () => {
+    c.header("Cache-Control", "no-store");
+    c.header("X-Read-Partial", "true");
+    return c.text(formatMarkdownDocument(
+      buildFrontmatter("抓取未完成", "", null, [], normalizedUrl, true),
+      "抓取超时，未能获取页面内容，请稍后重试。",
+    ));
+  };
+  try {
+    if (!(await withTimeout(
+      isSafeNavigationURL(normalizedUrl),
+      remainingTime(deadlineAt, requestTimeoutMs, "URL validation"),
+      "URL validation",
+    ))) {
+      return c.json({ error: "Unsafe URL" }, 400);
+    }
+  } catch (error) {
+    if (error instanceof OperationTimeoutError) return timeoutResponse();
+    throw error;
+  }
+  recordPhase("validate");
+
   const requestSignal = c.req.raw.signal as AbortSignal;
   const requestCacheControl = (c.req.header("Cache-Control") || "").toLowerCase();
   const noStore = /(?:^|,)\s*no-store\s*(?:,|$)/.test(requestCacheControl);
@@ -427,7 +449,11 @@ async function readPage(
     const existingFlight = inFlightReads.get(cacheKey);
     if (existingFlight) {
       try {
-        const outcome = await awaitWithAbort(existingFlight, requestSignal);
+        const outcome = await withTimeout(
+          awaitWithAbort(existingFlight, requestSignal),
+          remainingTime(deadlineAt, requestTimeoutMs, "shared read"),
+          "shared read",
+        );
         if (outcome.cacheable) {
           c.header("X-Cache", "HIT");
           return c.text(outcome.text);
@@ -436,6 +462,7 @@ async function readPage(
         if (requestSignal.aborted) {
           return c.json({ error: "抓取页面失败", message: "Request aborted" }, 499);
         }
+        if (Date.now() >= deadlineAt) return timeoutResponse();
         // Leader failed or aborted; fall through and perform an independent read.
       }
     }
@@ -450,7 +477,6 @@ async function readPage(
   }
 
   const flight = useCache && !forceRefresh ? inFlightReads.start(cacheKey) : null;
-  const deadlineAt = Date.now() + requestTimeoutMs;
   const diagnostics: ReadDiagnostics = { startedAt: requestStartedAt, phasesMs };
   let sharedResultText: string | null = null;
 
@@ -536,13 +562,17 @@ async function readPage(
       }
       recordPhase("browserSetup");
 
-      if (
-        await navigateToURL(
-          view,
-          normalizedUrl,
-          remainingTime(deadlineAt, navigateMs, "navigation"),
-        )
-      ) {
+      const navigationBudget = Math.max(1, Math.min(
+        navigateMs,
+        deadlineAt - Date.now() - Math.min(FALLBACK_SNAPSHOT_RESERVE_MS, Math.floor(requestTimeoutMs / 3)),
+      ));
+      const navigationPartial = await navigateToURL(
+        view,
+        normalizedUrl,
+        remainingTime(deadlineAt, navigationBudget, "navigation"),
+        true,
+      );
+      if (navigationPartial) {
         partial = true;
       }
       recordPhase("navigate");
@@ -550,23 +580,25 @@ async function readPage(
       const firstFinalURL = getCurrentURL(view, normalizedUrl);
       if (
         /^https?:\/\//i.test(firstFinalURL) &&
-        !(await isSafeNavigationURL(firstFinalURL))
+        !(await withTimeout(isSafeNavigationURL(firstFinalURL), remainingTime(deadlineAt, 5000, "redirect validation"), "redirect validation"))
       ) {
         throw new Error("Unsafe navigation target");
       }
 
-      const challengeResult = await waitForChallengeCompletion(view, {
-        maxWaitMs: challengeTimeoutMs,
-        deadlineAt,
-        diagnostics,
-        getResponseStatus: () => diagnostics.responseStatus,
-        signal: requestSignal,
-      });
+      const challengeResult = navigationPartial
+        ? { status: "fallback" as const, evaluateBlocked: false }
+        : await waitForChallengeCompletion(view, {
+            maxWaitMs: challengeTimeoutMs,
+            deadlineAt,
+            diagnostics,
+            getResponseStatus: () => diagnostics.responseStatus,
+            signal: requestSignal,
+          });
       recordPhase("challengeAndValidation");
       const challengeFinalURL = getCurrentURL(view, normalizedUrl);
       if (
         /^https?:\/\//i.test(challengeFinalURL) &&
-        !(await isSafeNavigationURL(challengeFinalURL))
+        !(await withTimeout(isSafeNavigationURL(challengeFinalURL), remainingTime(deadlineAt, 5000, "redirect validation"), "redirect validation"))
       ) {
         throw new Error("Unsafe navigation target");
       }
@@ -617,12 +649,16 @@ async function readPage(
       if (snapshotResult.mode === "cdp-dom") {
         partial = true;
       }
+      if (partial && (!/^https?:\/\//i.test(pageSnapshot.actualURL) ||
+        (!pageSnapshot.text.trim() && !pageSnapshot.html.trim()))) {
+        return timeoutResponse();
+      }
       recordPhase("snapshot");
 
       if (
         /^https?:\/\//i.test(pageSnapshot.actualURL) &&
         pageSnapshot.actualURL !== challengeFinalURL &&
-        !(await isSafeNavigationURL(pageSnapshot.actualURL))
+        !(await withTimeout(isSafeNavigationURL(pageSnapshot.actualURL), remainingTime(deadlineAt, 5000, "snapshot URL validation"), "snapshot URL validation"))
       ) {
         throw new Error("Unsafe navigation target");
       }
@@ -634,8 +670,11 @@ async function readPage(
        * describe the same DOM state and cannot overlap on the WebView slot.
        */
 
-      const rawText =
-        (await htmlParser(pageSnapshot.actualURL || normalizedUrl, html)) || text;
+      const oversized = html.length > 2_000_000 || text.length > 500_000;
+      if (oversized) partial = true;
+      const rawText = oversized
+        ? text.slice(0, 500_000) || "页面内容过大，无法安全提取正文。"
+        : (await htmlParser(pageSnapshot.actualURL || normalizedUrl, html)) || text;
       recordPhase("parse");
       const frontmatter = buildFrontmatter(
         title,
@@ -647,6 +686,7 @@ async function readPage(
       );
 
       const finalText = formatMarkdownDocument(frontmatter, rawText);
+      if (partial) c.header("X-Read-Partial", "true");
 
       const snapshotIsChallenge = isChallengePage(
         {
@@ -702,6 +742,9 @@ async function readPage(
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+    if (error instanceof OperationTimeoutError && !requestSignal.aborted) {
+      return timeoutResponse();
+    }
     return c.json(
       { error: "抓取页面失败", message },
       getErrorStatusCode(error),
