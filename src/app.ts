@@ -286,6 +286,7 @@ function logNavigationDiagnostics(
           ? diagnostics.challengeCompletedAt - diagnostics.challengeDetectedAt
           : null,
       challengeFallback: diagnostics.challengeFallback ?? false,
+      challengeFallbackReason: diagnostics.challengeFallbackReason ?? null,
       snapshotMode: diagnostics.snapshotMode ?? null,
       partial,
       phasesMs: diagnostics.phasesMs,
@@ -664,6 +665,18 @@ async function readPage(
       }
 
       const { title, description, pageMeta, authors, html, text } = pageSnapshot;
+      const snapshotIsChallenge = isChallengePage(
+        {
+          title,
+          text: text.slice(0, 4000),
+          textLength: text.trim().length,
+          url: pageSnapshot.actualURL,
+          readyState: "complete",
+        },
+        diagnostics.responseStatus,
+      );
+      const challengeDetected = !!diagnostics.challengeDetectedAt || snapshotIsChallenge;
+      if (challengeDetected) partial = true;
 
       /*
        * All page data is collected in one snapshot call so metadata and HTML
@@ -684,20 +697,11 @@ async function readPage(
         normalizedUrl,
         partial,
       );
+      if (challengeDetected) frontmatter.push("reason: challenge");
 
       const finalText = formatMarkdownDocument(frontmatter, rawText);
       if (partial) c.header("X-Read-Partial", "true");
 
-      const snapshotIsChallenge = isChallengePage(
-        {
-          title,
-          text: text.slice(0, 4000),
-          textLength: text.trim().length,
-          url: pageSnapshot.actualURL,
-          readyState: "complete",
-        },
-        diagnostics.responseStatus,
-      );
       if (useCache && !partial && !diagnostics.challengeDetectedAt && !snapshotIsChallenge && !pageSnapshot.hasWebStorage) {
         const ttl = navigationDiagnostics?.cacheSafety?.ttl(pageSnapshot.actualURL, CACHE_TTL_MS) ?? 0;
         if (ttl > 0) {

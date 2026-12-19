@@ -26,13 +26,13 @@ export interface ChallengeDiagnostics {
   challengeDetectedAt?: number;
   challengeCompletedAt?: number;
   challengeFallback?: boolean;
-  challengeFallbackReason?: "timeout" | "error";
+  challengeFallbackReason?: "timeout" | "error" | "challenge";
 }
 
 export interface ChallengeResult {
   status: "none" | "completed" | "fallback";
   evaluateBlocked: boolean;
-  reason?: "timeout" | "error";
+  reason?: "timeout" | "error" | "challenge";
 }
 
 export interface ChallengeWaitOptions {
@@ -144,7 +144,7 @@ export async function waitForChallengeCompletion(
   } = options;
 
   const fallback = (
-    reason: "timeout" | "error",
+    reason: "timeout" | "error" | "challenge",
     evaluateBlocked: boolean,
   ): ChallengeResult => {
     diagnostics.challengeFallback = true;
@@ -195,43 +195,5 @@ export async function waitForChallengeCompletion(
   }
 
   diagnostics.challengeDetectedAt = Date.now();
-
-  while (Date.now() < waitDeadline) {
-    if (signal?.aborted) throw new Error("Request aborted");
-
-    const remainingToWait = waitDeadline - Date.now();
-    await sleep(Math.min(pollMs, remainingToWait), signal);
-    if (signal?.aborted) throw new Error("Request aborted");
-
-    const timeout = computeCheckTimeoutMs(deadlineAt, checkTimeoutMs, reserveMs);
-    if (timeout <= 0) {
-      return fallback("timeout", false);
-    }
-
-    try {
-      const state = await getChallengeState(view, timeout);
-      consecutiveErrors = 0;
-      if (
-        !isChallengePage(state, getResponseStatus?.()) &&
-        state.readyState === "complete"
-      ) {
-        diagnostics.challengeCompletedAt = Date.now();
-        return { status: "completed", evaluateBlocked: false };
-      }
-    } catch (error) {
-      if (signal?.aborted) throw new Error("Request aborted");
-      if (error instanceof OperationTimeoutError) {
-        return fallback("timeout", true);
-      }
-
-      // Challenge pages frequently reload/redirect as they resolve, which can
-      // transiently destroy the JS execution context. Retry before falling back.
-      consecutiveErrors++;
-      if (consecutiveErrors >= maxConsecutiveErrors) {
-        return fallback("error", false);
-      }
-    }
-  }
-
-  return fallback("timeout", false);
+  return fallback("challenge", false);
 }

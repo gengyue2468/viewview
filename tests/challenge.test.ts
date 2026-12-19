@@ -22,6 +22,30 @@ function createMockView(
 }
 
 describe("challenge detection and fallback", () => {
+  test("returns different challenge pages without waiting regardless of configured timeout", async () => {
+    for (const state of [
+      { title: "Security Check", text: "Your browser is being verified" },
+      { title: "Just a moment...", text: "Checking your browser" },
+      { title: "请稍候", text: "正在验证您" },
+      { title: "Attention", text: "Please enable javascript and cookies" },
+    ]) {
+      const view = createMockView(async () => ({
+        ...state,
+        url: "https://example.com/",
+        readyState: "complete",
+      }));
+      const diagnostics: ChallengeDiagnostics = {};
+      const result = await waitForChallengeCompletion(view, {
+        maxWaitMs: 300_000,
+        deadlineAt: Date.now() + 310_000,
+        diagnostics,
+      });
+      expect(result.reason).toBe("challenge");
+      expect(view.calls).toBe(1);
+      expect(diagnostics.challengeFallbackReason).toBe("challenge");
+    }
+  });
+
   test("returns none immediately for a normal page", async () => {
     const view = createMockView(async () => ({
       title: "Hello World",
@@ -44,7 +68,7 @@ describe("challenge detection and fallback", () => {
     expect(view.calls).toBe(1);
   });
 
-  test("retries transient evaluate errors during challenge redirect and completes", async () => {
+  test("returns a detected challenge immediately instead of polling", async () => {
     const view = createMockView(async (call) => {
       if (call === 1) {
         return {
@@ -73,11 +97,11 @@ describe("challenge detection and fallback", () => {
       pollMs: 10,
     });
 
-    expect(result).toEqual({ status: "completed", evaluateBlocked: false });
+    expect(result).toEqual({ status: "fallback", evaluateBlocked: false, reason: "challenge" });
     expect(diagnostics.challengeDetectedAt).toBeDefined();
-    expect(diagnostics.challengeCompletedAt).toBeDefined();
-    expect(diagnostics.challengeFallback).toBeUndefined();
-    expect(view.calls).toBe(3);
+    expect(diagnostics.challengeCompletedAt).toBeUndefined();
+    expect(diagnostics.challengeFallback).toBe(true);
+    expect(view.calls).toBe(1);
   });
 
   test("falls back instead of throwing when challenge does not resolve in time", async () => {
@@ -99,12 +123,12 @@ describe("challenge detection and fallback", () => {
     expect(result).toEqual({
       status: "fallback",
       evaluateBlocked: false,
-      reason: "timeout",
+      reason: "challenge",
     });
     expect(diagnostics.challengeDetectedAt).toBeDefined();
     expect(diagnostics.challengeCompletedAt).toBeUndefined();
     expect(diagnostics.challengeFallback).toBe(true);
-    expect(diagnostics.challengeFallbackReason).toBe("timeout");
+    expect(diagnostics.challengeFallbackReason).toBe("challenge");
   });
 
   test("reserves time before request deadline for fallback DOM capture", async () => {
@@ -148,7 +172,7 @@ describe("challenge detection and fallback", () => {
     expect(result).toEqual({
       status: "fallback",
       evaluateBlocked: false,
-      reason: "timeout",
+      reason: "challenge",
     });
     expect(view.calls).toBe(1);
   });

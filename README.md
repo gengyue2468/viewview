@@ -23,7 +23,7 @@ curl -X POST http://localhost:9233/read \
 
 本地开发运行 `bun run dev`：Bun 会自动查找已安装的 Chrome、Chromium、Edge 或 Brave，并使用独立临时 profile 启动无头浏览器，无需手动启动浏览器或开放 CDP 端口。可通过 `BUN_CHROME_PATH` 指定浏览器可执行文件，使用 `DEV_PORT` 更改开发服务端口（默认 `9233`）。浏览器在首次抓取时启动。
 
-其他启动方式保持原有行为：需要在服务端安装 chromium、chrome 或者 edge，并在 `127.0.0.1:9222` 暴露 CDP 调试端口。挑战页会在同一个浏览器会话中等待最多 300 秒（可通过 `challenge_timeout` 查询参数调整，范围 `0`–`300000` 毫秒，`0` 表示跳过等待），验证自然完成后再提取页面；不会自动处理需要交互的验证码。若挑战等待超时或检测异常，会自动预留时间窗口兜底直接抓取当前 DOM（优先通过页面快照提取，`evaluate` 不可用时回退至 CDP `DOM.getOuterHTML`），返回结果会标记 `partial: true` 且不会写入缓存。
+其他启动方式保持原有行为：需要在服务端安装 chromium、chrome 或者 edge，并在 `127.0.0.1:9222` 暴露 CDP 调试端口。检测到挑战页后会立即提取当前页面，不等待验证，也不自动处理验证码；结果标记 `partial: true` 和 `reason: challenge`，不会写入缓存。检测异常时会尝试通过 CDP DOM 兜底。原有 `challenge_timeout` 参数暂时保留用于兼容，但不会延长已检测到的挑战页等待时间。
 
 默认启用内置站点兼容性 UA profile（包含微信与 Bilibili）；设置 `ENABLE_UA_OVERRIDE=false` 可关闭。微信 profile 同时调整语言、Client Hints 和移动视口，不只是替换 UA 字符串。如需进一步提速并节省带宽，可设置 `BLOCK_STATIC_ASSETS=true` 在 CDP 网络层拦截图片、字体和音视频等非文本资源。
 
