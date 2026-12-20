@@ -1,6 +1,7 @@
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { parse } from "tldts";
+import ipaddr from "ipaddr.js";
 
 const FILTERED_HOSTS = [
   "multimedia.nt.qq.com.cn",
@@ -109,6 +110,23 @@ export async function isSafeNavigationURL(rawUrl: string): Promise<boolean> {
     return addresses.length > 0 && addresses.every(({ address }) => isPublicAddress(address));
   } catch {
     return false;
+  }
+}
+
+/** Resolve once and require every address to be globally routable. */
+export async function resolvePublicNavigationAddresses(rawUrl: string) {
+  if (!isValidURL(rawUrl)) return [];
+  try {
+    const url = new URL(rawUrl);
+    if (url.username || url.password || (url.port && url.port !== "80" && url.port !== "443")) return [];
+    const addresses = await lookup(url.hostname, { all: true, verbatim: true });
+    if (!addresses.length || !addresses.every(({ address }) => {
+      const parsed = ipaddr.process(address);
+      return parsed.range() === "unicast";
+    })) return [];
+    return addresses;
+  } catch {
+    return [];
   }
 }
 

@@ -10,6 +10,7 @@ import {
   invalidateBrowserBackendCache,
 } from "./lib/browser";
 import { htmlParser } from "./lib/parser";
+import { fetchDirectMarkdown, formatDirectMarkdown } from "./lib/markdown-fetch";
 import { ReadCache } from "./lib/cache";
 import { CacheSafety } from "./lib/cache-safety";
 import {
@@ -107,6 +108,7 @@ interface ReadDiagnostics extends ChallengeDiagnostics {
   responseStatus?: number;
   responseURL?: string;
   snapshotMode?: "evaluate" | "cdp-dom";
+  source?: "markdown";
 }
 
 function getErrorStatusCode(error: unknown) {
@@ -288,6 +290,7 @@ function logNavigationDiagnostics(
       challengeFallback: diagnostics.challengeFallback ?? false,
       challengeFallbackReason: diagnostics.challengeFallbackReason ?? null,
       snapshotMode: diagnostics.snapshotMode ?? null,
+      source: diagnostics.source ?? "browser",
       partial,
       phasesMs: diagnostics.phasesMs,
       durationMs: Date.now() - diagnostics.startedAt,
@@ -428,6 +431,9 @@ async function readPage(
   const hasClientSecrets = !!c.req.header("Cookie") ||
     (c.req.method === "GET" && !!c.req.header("Authorization"));
   const useCache = CACHE_TTL_MS > 0 && !noStore && !hasClientSecrets;
+  const directMarkdown = c.req.header("X-Read-Engine")?.toLowerCase() !== "browser" &&
+    !new URL(normalizedUrl).hash &&
+    !(Bun.env.ENABLE_UA_OVERRIDE !== "false" && pluginRegistry.resolve(normalizedUrl));
   const cacheKey = JSON.stringify([
     c.req.method === "POST" ? "authenticated" : "public",
     normalizedUrl,
@@ -437,6 +443,7 @@ async function readPage(
     stableThreshold,
     requestTimeoutMs,
     challengeTimeoutMs,
+    directMarkdown,
   ]);
   c.header("Cache-Control", "no-store");
 
@@ -485,6 +492,27 @@ async function readPage(
     let partial = false;
     let evaluateBlocked = false;
 
+    if (directMarkdown) {
+      const budget = Math.max(0, Math.min(7000, Math.floor((deadlineAt - Date.now()) / 3)));
+      const markdown = await fetchDirectMarkdown(normalizedUrl, budget, requestSignal, forceRefresh);
+      recordPhase("markdownFetch");
+      if (requestSignal.aborted) throw new Error("Request aborted");
+      if (markdown !== null && !isChallengePage({
+        title: "",
+        text: markdown.slice(0, 4000),
+        textLength: markdown.length,
+        url: normalizedUrl,
+        readyState: "complete",
+      }, 200)) {
+        c.header("X-Read-Source", "markdown");
+        diagnostics.responseStatus = 200;
+        diagnostics.source = "markdown";
+        logNavigationDiagnostics(normalizedUrl, normalizedUrl, diagnostics, false);
+        return c.text(formatDirectMarkdown(markdown, normalizedUrl));
+      }
+    }
+
+    c.header("X-Read-Source", "browser");
     const backend = await withTimeout(
       getBrowserBackend(DEVELOPMENT_BROWSER),
       remainingTime(deadlineAt, 5000, "browser connection"),

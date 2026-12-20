@@ -33,6 +33,8 @@ curl -X POST http://localhost:9233/read \
 
 `[read]` 日志中的 `phasesMs` 记录校验、浏览器初始化、导航、挑战检测、网络等待、内容稳定检查、快照和解析耗时，同时记录 `challengeFallback` 和 `snapshotMode` 便于定位慢请求或兜底抓取；该日志中的 URL 不包含查询参数。
 
+默认先通过 HTTP 请求 `Accept: text/markdown`；只有目标明确返回成功的 UTF-8 Markdown 时才直接使用，否则回退浏览器。直取最多等待 7 秒（同时受总请求预算限制）、最多跟随 3 次重定向，响应最多 2 MiB。每次重定向均重新验证公网地址并固定实际连接的 IP；依然建议对服务进程和浏览器配置网络出口限制。响应头 `X-Read-Source: markdown` 或 `browser` 表示本次使用的路径（缓存命中可能不提供该头）。直取结果目前不进入缓存。带 hash 路由、内置浏览器 profile 的站点默认使用浏览器；请求头 `X-Read-Engine: browser` 可强制使用浏览器。强制刷新时直取会向来源发送 `Cache-Control: no-cache`。
+
 ## 缓存
 
 抓取结果默认保存在当前进程的内存中，最长 60 秒，最多 200 条、约 16 MiB，单条最多约 512 KiB；超出容量时按最近最少使用淘汰。可通过 `CACHE_TTL_MS`、`CACHE_MAX_ENTRIES`、`CACHE_MAX_BYTES` 和 `CACHE_MAX_ENTRY_BYTES` 调整，`CACHE_TTL_MS=0` 关闭缓存。重启后缓存清空，多进程或多实例之间不共享。同时对并发到达的相同可缓存请求做 in-flight 合并（Singleflight），仅在确认结果可安全缓存时复用，避免重复占用浏览器槽位。
